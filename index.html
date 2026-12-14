@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Code Corrector</title>
+<style>
+:root{--bg:#eef2f8;--card:#fff;--ink:#17264d;--mute:#5d6a89;--red:#c9243f;--green:#14714a;--line:#cbd4e6}
+@media(prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#101728;--card:#19223a;--ink:#e7ecf8;--mute:#9aa7c7;--red:#ff7a8c;--green:#62d3a0;--line:#2e3a5c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:1100px;margin:auto;padding:24px;display:grid;grid-template-columns:3fr 2fr;gap:20px}
+header{grid-column:1/-1}h1{margin:0}header p{margin:4px 0;color:var(--mute)}
+.bar{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:10px}
+select,button{font:inherit;padding:8px 14px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
+#check{background:var(--ink);color:var(--card)}
+.editor{display:flex;height:460px;background:var(--card);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+#nums,#code{font:14px/22px Consolas,monospace;padding-top:10px;padding-bottom:10px}
+#nums{overflow:hidden;text-align:right;color:var(--mute);min-width:44px;border-right:2px solid var(--red)}
+#nums div{padding:0 8px}#nums .bad{background:var(--red);color:var(--card)}
+#code{flex:1;border:0;resize:none;padding-left:10px;background:transparent;color:var(--ink);white-space:pre;tab-size:4}
+.err{display:block;width:100%;text-align:left;margin-bottom:10px;border-left:5px solid var(--red)}
+.err b{color:var(--red)}.err span{display:block;color:var(--mute)}
+.fix{display:block;width:100%;margin:-6px 0 16px;text-align:left;color:var(--green);border-color:var(--green);font-family:Consolas,monospace;overflow-wrap:anywhere}
+.ok{color:var(--green);font-weight:600}
+@media(max-width:760px){main{grid-template-columns:1fr;padding:14px}}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Code Corrector</h1><p>Paste your code to see which line is wrong and how to fix it.</p></header>
+<section>
+  <div class="bar">
+    <select id="lang" aria-label="Language">
+      <option value="auto">Auto detect</option><option value="js">JavaScript</option><option value="py">Python</option>
+      <option value="java">Java</option><option value="c">C / C++</option><option value="html">HTML</option><option value="json">JSON</option>
+    </select>
+    <button id="check">Check code</button><button id="sample">Load sample</button><button id="fixall">Fix all</button><button id="undo">Undo fix</button><button id="clear">Clear</button>
+  </div>
+  <div class="editor"><div id="nums"></div><textarea id="code" spellcheck="false" aria-label="Your code"></textarea></div>
+</section>
+<section><h2>Errors and hints</h2><div id="out" aria-live="polite">Press “Check code” to start.</div></section>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/acorn@8.14.0/dist/acorn.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const code = $('code'), nums = $('nums'), out = $('out');
+let errors = [], current = 'js';
+const add = (line, msg, hint) => errors.push({line, msg, hint});
+
+function detect(s){
+  const t = s.trim();
+  if (t.startsWith('<')) return 'html';
+  if (/^[\[{]/.test(t) && /"[^"]*"\s*:/.test(t)) return 'json';
+  if (/#include/.test(t)) return 'c';
+  if (/public\s+(static|class)|System\.out/i.test(t)) return 'java';
+  if (/^\s*(def |elif |from \w+ import|import \w+\s*$|(if|for|while|class)\b[^{]*:\s*$)|^\s*print\b/m.test(t)) return 'py';
+  return 'js';
+}
+
+/* Hides comments and string contents, and reports unclosed ones */
+function mask(s, lang){
+  let r = '', i = 0, line = 1;
+  const blank = x => x.replace(/[^\n]/g, ' ');
+  while (i < s.length){
+    const rest = s.slice(i);
+    const comment = rest.match(lang === 'py' ? /^#.*/ : /^(\/\/.*|\/\*[\s\S]*?(\*\/|$))/);
+    let part, m;
+    if (comment){
+      part = blank(comment[0]);
+      if (comment[0].startsWith('/*') && !comment[0].endsWith('*/')) add(line, 'Comment is not closed', 'Add */ where the comment ends.');
+    } else if (lang === 'py' && (m = rest.match(/^("""|''')/))){
+      const end = rest.indexOf(m[0], 3);
+      if (end < 0) add(line, 'Triple-quoted string is not closed', 'Add ' + m[0] + ' at the end of the text.');
+      const all = end < 0 ? rest : rest.slice(0, end + 3);
+      part = '"' + blank(all.slice(1, -1)) + '"';
+      part = part.slice(0, all.length);
+    } else if (s[i] === '"' || s[i] === "'"){
+      const q = s[i];
+      m = rest.match(q === '"' ? /^"(\\.|[^"\\\n])*"/ : /^'(\\.|[^'\\\n])*'/);
+      if (m) part = q + blank(m[0].slice(1, -1)) + q;
+      else {
+        add(line, 'String is not closed', 'Add a closing ' + q + ' at the end of the text.');
+        part = blank(rest.split('\n')[0]);
+      }
+    } else part = s[i];
+    r += part; i += part.length; line += part.split('\n').length - 1;
+  }
+  return r;
+}
+
+function brackets(m){
+  const pair = {')':'(', ']':'[', '}':'{'}, stack = [];
+  let line = 1;
+  for (const ch of m){
+    if (ch === '\n') line++;
+    else if ('([{'.includes(ch)) stack.push({ch, line});
+    else if (pair[ch]){
+      const top = stack.pop();
+      if (!top) add(line, 'Extra "' + ch + '"', 'Remove it, or add the matching "' + pair[ch] + '" before it.');
+      else if (top.ch !== pair[ch]) add(line, '"' + ch + '" does not match "' + top.ch + '" from line ' + top.line, 'Close brackets in the reverse order you opened them.');
+    }
+  }
+  stack.forEach(b => add(b.line, '"' + b.ch + '" is never closed', 'Add the closing bracket where this block or expression ends.'));
+}
+
+function python(src, m){
+  const raw = src.split('\n');
+  let depth = 0, cont = false, indents = [0], opener = 0, startIndent = 0, startLine = 0, stmt = '';
+  m.split('\n').forEach((l, i) => {
+    const n = i + 1, t = l.trim();
+    if (!t) return;
+    if (depth <= 0 && !cont){
+      const ws = raw[i].match(/^[ \t]*/)[0], ind = ws.replace(/\t/g, '    ').length, last = indents[indents.length - 1];
+      if (ws.includes(' ') && ws.includes('\t')) add(n, 'Tabs and spaces are mixed', 'Indent with 4 spaces only.');
+      if (opener){
+        if (ind <= startIndent) add(n, 'Indented block expected', 'Indent this line under line ' + opener + '.');
+        else indents.push(ind);
+      } else if (ind > last) add(n, 'Unexpected indent', 'Remove the extra spaces, or end the line above with ":".');
+      else {
+        while (indents[indents.length - 1] > ind) indents.pop();
+        if (indents[indents.length - 1] !== ind){ add(n, 'Indentation does not match', 'Line it up with an earlier block.'); indents.push(ind); }
+      }
+      opener = 0; startIndent = ind; startLine = n; stmt = '';
+      if (/^print\s+[^\s(=]/.test(t)) add(n, 'print needs brackets', 'Write print("...") in Python 3.');
+      if (/^else\s+if\b/.test(t)) add(n, '"else if" is not Python', 'Use elif.');
+      if (/^(if|elif|while)\b[^(\[]*[^=!<>:+\-*\/]=(?!=)/.test(t)) add(n, '"=" used in a condition', 'Use "==" to compare values.');
+    }
+    stmt += ' ' + t;
+    depth += (t.match(/[(\[{]/g) || []).length - (t.match(/[)\]}]/g) || []).length;
+    cont = t.endsWith('\\');
+    if (depth <= 0 && !cont){
+      const s = stmt.trim();
+      if (/^(if|elif|else|for|while|def|class|try|except|finally|with)\b/.test(s)){
+        if (s.endsWith(':')) opener = startLine;
+        else if (!s.includes(':')){ add(n, 'Missing ":"', 'Add a colon at the end of this line.'); opener = startLine; }
+      } else if (s.endsWith(':')) opener = startLine;
+    }
+  });
+  if (opener) add(opener, 'Block is empty', 'Add an indented line below, for example: pass');
+}
+
+function cLike(m, lang){
+  const lines = m.split('\n');
+  let depth = 0;
+  lines.forEach((l, i) => {
+    const t = l.trim(), n = i + 1;
+    depth += (t.match(/[(\[]/g) || []).length - (t.match(/[)\]]/g) || []).length;
+    if (!t || t.startsWith('#') || t.startsWith('@')) return;
+    if (/\bif\s*\([^=!<>]*[^=!<>+\-*\/]=(?!=)/.test(t)) add(n, '"=" used in a condition', 'Use "==" to compare values.');
+    if (lang === 'java' && /\bsystem\.out|\bstring\s+\w+/.test(t)) add(n, 'Wrong capital letter', 'Java is case sensitive: write System and String.');
+    if (depth > 0 || /[;{}:,(\[=+\-*\/&|<>?\\]$/.test(t) && !/(\+\+|--)$/.test(t)) return;
+    if (/^(if|for|while|switch|else|do|try|catch|finally|public|private|protected|class|struct|enum|template|namespace)\b/.test(t) && !t.includes('=')) return;
+    const next = (lines.slice(i + 1).find(x => x.trim()) || '').trim();
+    if (/^[{.+\-*\/&|?:=]/.test(next) && !/^(\+\+|--)/.test(next)) return;
+    if (next.startsWith('}') && !/=|\)$|\+\+$|--$|^(return|break|continue)\b/.test(t)) return;
+    if (/\)$/.test(t) && /^[\w<>\[\]*]+\s+\w+\s*\(/.test(t) && !/^return/.test(t)) return;
+    add(n, 'Missing ";"', 'Add a semicolon at the end of this line.');
+  });
+}
+
+function html(s){
+  const voids = /^(area|base|br|col|embed|hr|img|input|link|meta|source|track|wbr)$/;
+  const clean = s.replace(/<!--[\s\S]*?-->|(<(script|style)\b[^>]*>)([\s\S]*?)(?=<\/\2>)/gi,
+    (x, open, tag, body) => open ? open + body.replace(/[^\n]/g, ' ') : x.replace(/[^\n]/g, ' '));
+  const re = /<(\/?)([a-z][\w-]*)((?:"[^"]*"|'[^']*'|[^'">])*)>/gi, stack = [];
+  let m;
+  while ((m = re.exec(clean))){
+    const line = clean.slice(0, m.index).split('\n').length, name = m[2].toLowerCase();
+    if (voids.test(name) || m[3].endsWith('/')) continue;
+    if (!m[1]) stack.push({name, line});
+    else {
+      const at = stack.map(x => x.name).lastIndexOf(name);
+      if (at < 0) add(line, '</' + name + '> has no opening tag', 'Remove it or add <' + name + '> earlier.');
+      else stack.splice(at).slice(1).forEach(x => add(x.line, '<' + x.name + '> is not closed', 'Add </' + x.name + '> before </' + name + '>.'));
+    }
+  }
+  stack.forEach(x => add(x.line, '<' + x.name + '> is not closed', 'Add </' + x.name + '>.'));
+}
+
+function javascript(s){
+  if (!window.acorn){ brackets(mask(s, 'js')); return add(1, 'Full JavaScript checker did not load', 'Check your internet connection and reload.'); }
+  const opts = {ecmaVersion:'latest', allowHashBang:true};
+  try {
+    try { acorn.parse(s, {...opts, sourceType:'script'}); }
+    catch (e){ acorn.parse(s, {...opts, sourceType:'module'}); }
+  } catch (e){
+    let hint = 'Look at this line and the line above for a missing bracket, comma, quote or operator.';
+    if (/Unterminated string|Unterminated template/.test(e.message)) hint = 'Add the closing quote.';
+    else if (/already been declared/.test(e.message)) hint = 'Rename it, or remove the second let/const.';
+    else if (/return.*outside/.test(e.message)) hint = 'Put return inside a function. Check for an early "}".';
+    add(e.loc.line, e.message.replace(/ \(\d+:\d+\)$/, ''), hint);
+  }
+}
+
+function json(s){
+  try { JSON.parse(s); }
+  catch (e){
+    let line = 1;
+    const pos = e.message.match(/position (\d+)/), ln = e.message.match(/line (\d+)/);
+    if (ln) line = +ln[1];
+    else if (pos) line = s.slice(0, +pos[1]).split('\n').length;
+    else try { acorn.parseExpressionAt(s, 0, {ecmaVersion:'latest'}); } catch (x){ line = x.loc ? x.loc.line : 1; }
+    add(line, 'Invalid JSON: ' + e.message, 'Use double quotes, put commas between items, and remove trailing commas.');
+  }
+}
+
+function run(){
+  const s = code.value;
+  errors = [];
+  if (!s.trim()){ out.textContent = 'Paste some code first.'; return draw(); }
+  const lang = $('lang').value === 'auto' ? detect(s) : $('lang').value;
+  current = lang;
+  if (lang === 'js') javascript(s);
+  else if (lang === 'json') json(s);
+  else if (lang === 'html') html(s);
+  else {
+    const m = mask(s, lang);
+    brackets(m);
+    lang === 'py' ? python(s, m) : cLike(m, lang);
+  }
+  errors.sort((a, b) => a.line - b.line);
+  out.textContent = '';
+  const name = $('lang').querySelector('[value="' + lang + '"]').textContent;
+  const head = document.createElement('p');
+  head.className = errors.length ? '' : 'ok';
+  head.textContent = name + ': ' + (errors.length ? errors.length + ' possible error(s)' : 'no errors found by these checks');
+  out.append(head);
+  errors.forEach(e => {
+    const b = document.createElement('button'), t = document.createElement('b'), h = document.createElement('span');
+    b.className = 'err';
+    t.textContent = 'Line ' + e.line + ': ' + e.msg;
+    h.textContent = 'Hint: ' + e.hint;
+    b.append(t, h);
+    b.onclick = () => {
+      const lines = code.value.split('\n'), start = lines.slice(0, e.line - 1).join('\n').length + (e.line > 1 ? 1 : 0);
+      code.focus();
+      code.setSelectionRange(start, start + (lines[e.line - 1] || '').length);
+      code.scrollTop = (e.line - 4) * 22;
+    };
+    out.append(b);
+    const fixed = fix(e, s, lang);
+    if (fixed === null || fixed === s) return;
+    const old = s.split('\n'), now = fixed.split('\n');
+    let n = 0;
+    while (old[n] === now[n]) n++;
+    const f = document.createElement('button');
+    f.className = 'fix';
+    f.textContent = 'Apply fix: ' + ((now[n] || '').trim() || '(remove text)');
+    f.onclick = () => apply(fixed);
+    out.append(f);
+  });
+  draw();
+}
+
+function draw(){
+  const bad = new Set(errors.map(e => e.line));
+  nums.innerHTML = code.value.split('\n').map((_, i) => '<div class="' + (bad.has(i + 1) ? 'bad' : '') + '">' + (i + 1) + '</div>').join('');
+  nums.scrollTop = code.scrollTop;
+}
+
+code.oninput = () => { errors = []; draw(); };
+code.onscroll = () => nums.scrollTop = code.scrollTop;
+$('check').onclick = run;
+$('clear').onclick = () => { code.value = ''; errors = []; out.textContent = 'Press “Check code” to start.'; draw(); };
+/* Returns the whole code with one error fixed, or null if there is no safe guess */
+function fix(e, s, lang){
+  if (lang === 'js') return fixJs(s);
+  if (lang === 'json'){
+    const t = s.replace(/,(\s*[}\]])/g, '$1').replace(/'([^'"\n]*)'/g, '"$1"');
+    try { JSON.parse(t); return t === s ? null : t; } catch (x){ return null; }
+  }
+  const lines = s.split('\n'), i = e.line - 1, L = lines[i] || '';
+  const cm = L.match(lang === 'py' ? /^((?:"[^"]*"|'[^']*'|[^#"'])*?)(\s*#.*)$/ : lang === 'html' ? /^$/ : /^((?:"[^"]*"|'[^']*'|[^"'\/]|\/(?![\/*]))*?)(\s*(?:\/\/|\/\*).*)$/);
+  const body = (cm ? cm[1] : L).trimEnd(), tail = cm ? cm[2] : '';
+  const set = x => { lines[i] = x + tail; return lines.join('\n'); };
+  const indent = x => x.match(/^\s*/)[0];
+  const msg = e.msg;
+  let m;
+  if (msg === 'Missing ";"') return set(body + ';');
+  if (msg === 'Missing ":"') return set(body + ':');
+  if (msg === 'print needs brackets') return set(body.replace(/print\s+(.*)$/, 'print($1)'));
+  if (msg === '"else if" is not Python') return set(body.replace(/else\s+if/, 'elif'));
+  if (msg === '"=" used in a condition') return set(body.replace(/\b((?:if|elif|while)\b.*?[^=!<>+\-*\/])=(?!=)/, '$1=='));
+  if (msg === 'Wrong capital letter') return set(body.replace(/\bsystem\.out/g, 'System.out').replace(/\bstring(?=\s+\w)/g, 'String'));
+  if (msg === 'String is not closed'){
+    const q = e.hint.match(/closing (["'])/)[1], p = body.match(/^(.*?)([)\];,]*)$/);
+    return set(p[1] + q + p[2]);
+  }
+  if ((m = msg.match(/^"([(\[{])" is never closed/))){
+    if (m[1] === '{') return s.trimEnd() + '\n' + indent(L) + '}';
+    const p = body.match(/^(.*?)([;:{]*)$/);
+    return set(p[1] + (m[1] === '(' ? ')' : ']') + p[2]);
+  }
+  if ((m = msg.match(/^Extra "(.)"/))){
+    const at = body.lastIndexOf(m[1]);
+    return set(body.slice(0, at) + body.slice(at + 1));
+  }
+  if ((m = msg.match(/^<\/([\w-]+)> has no/))) return set(L.replace(new RegExp('</' + m[1] + '\\s*>', 'i'), ''));
+  if ((m = msg.match(/^<([\w-]+)> is not closed/))){
+    const end = '</' + m[1] + '>', before = (e.hint.match(/before (<\/[\w-]+>)/) || [])[1];
+    const at = before ? L.lastIndexOf(before) : -1;
+    if (at >= 0) return set(L.slice(0, at) + end + L.slice(at));
+    return L.trim().endsWith('>') && !/^(div|ul|ol|body|html|head|table|section|main)$/.test(m[1]) ? set(L + end) : s.trimEnd() + '\n' + end;
+  }
+  if (msg === 'Indented block expected') return set(indent(lines[+e.hint.match(/line (\d+)/)[1] - 1]) + '    ' + L.trim());
+  if (msg === 'Unexpected indent'){
+    const prev = lines.slice(0, i).reverse().find(x => x.trim()) || '';
+    return set(indent(prev) + body.trim());
+  }
+  if (msg === 'Tabs and spaces are mixed') return set(indent(L).replace(/\t/g, '    ') + body.trim());
+  if (msg === 'Block is empty'){ lines.splice(i + 1, 0, indent(L) + '    pass'); return lines.join('\n'); }
+  return null;
+}
+
+/* Tries small insertions and keeps one only if the JavaScript then parses */
+function fixJs(s){
+  if (!window.acorn) return null;
+  const parse = x => acorn.parse(x, {ecmaVersion:'latest', sourceType:'module', allowHashBang:true});
+  let pos;
+  try { parse(s); return null; } catch (x){ pos = x.pos; }
+  const eol = s.indexOf('\n', pos) < 0 ? s.length : s.indexOf('\n', pos);
+  for (const at of [pos, s.slice(0, pos).trimEnd().length, eol, s.length])
+    for (const c of [')', ']', '}', ',', ';', '"', "'"]){
+      const t = s.slice(0, at) + c + s.slice(at);
+      try { parse(t); return t; } catch (x){}
+    }
+  return null;
+}
+
+let history = [];
+function apply(t){ history.push(code.value); code.value = t; run(); }
+function fixAll(){
+  const before = code.value;
+  for (let n = 0; n < 30; n++){
+    run();
+    const t = errors.map(e => fix(e, code.value, current)).find(x => x !== null && x !== code.value);
+    if (t === undefined) break;
+    code.value = t;
+  }
+  if (code.value !== before) history.push(before);
+  run();
+}
+$('fixall').onclick = fixAll;
+$('undo').onclick = () => { if (history.length){ code.value = history.pop(); run(); } };
+
+const samples = {
+  js: 'let total = 0;\nfor (let i = 1; i <= 5; i++) {\n  total += i;\n}\nconsole.log("Total: " + total;',
+  py: 'def greet(name)\n    print "Hello " + name\n\ngreet("Sam"',
+  java: 'public class Main {\n    public static void main(String[] args) {\n        int age = 20\n        system.out.println(age);\n    }\n}',
+  c: '#include <stdio.h>\n\nint main() {\n    int x = 5;\n    if (x = 10) {\n        printf("Ten")\n    }\n    return 0;\n}',
+  html: '<div>\n  <h1>Welcome</h1>\n  <p>This is <b>bold text</p>\n</div>',
+  json: '{\n  "name": "Sam",\n  "age": 20,\n}'
+};
+function loadSample(){
+  const v = $('lang').value;
+  code.value = samples[v === 'auto' ? 'py' : v];
+  errors = [];
+  out.textContent = 'Press “Check code” to start.';
+  draw();
+}
+$('sample').onclick = loadSample;
+$('lang').onchange = loadSample;
+loadSample();
+</script>
+</body>
+</html>
